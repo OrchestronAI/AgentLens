@@ -20,6 +20,7 @@ import { detectWaste, calculateHealthScore } from '../../core/waste-detector.js'
 import { getModelDisplayName } from '../../utils/model-display.js';
 import { readConfigFile, writeConfigFile, deleteConfigFile, getEffectiveConfig, CONFIG_FILE_PATH, KNOWN_KEYS } from '../../config/config-file.js';
 import { mergeConfigFile } from '../../config/env.js';
+import { computeBlocks, formatProgressBar, formatTimeRange, formatWindowDate, DEFAULT_WINDOW_HOURS, DEFAULT_TOKEN_LIMIT, type BillingWindow } from '../../core/blocks.js';
 
 interface CLIOptions {
   period?: string;
@@ -539,6 +540,73 @@ program
         console.log(colorize(`Active issues: ${todayFull.events!.length}`, 'yellow'));
       }
       
+    } catch (err: any) {
+      console.error(colorize(`Error: ${err.message}`, 'red'));
+      process.exit(1);
+    }
+  });
+
+program
+  .command('blocks')
+  .description(`Show billing window blocks (default ${DEFAULT_WINDOW_HOURS}h rolling windows)`)
+  .option('--hours <n>', 'Window size in hours', String(DEFAULT_WINDOW_HOURS))
+  .option('--limit <tokens>', 'Token limit per window')
+  .option('-p, --period <period>', 'Time period: today, week, month, all', '30days')
+  .option('--provider <provider>', 'Filter by provider')
+  .option('--format <type>', 'Output format: text, json', 'text')
+  .action(async (options) => {
+    try {
+      const hours = parseInt(options.hours, 10);
+      if (isNaN(hours) || hours < 1) {
+        console.error(colorize('--hours must be a positive number', 'red'));
+        process.exit(1);
+      }
+
+      const limit = options.limit ? parseInt(options.limit, 10) : DEFAULT_TOKEN_LIMIT;
+      const periodDays = parsePeriod(options.period || '30days');
+      const filters = getFilters(options);
+
+      const { sessions } = await CoreEngine.run(periodDays, 'USD', filters);
+      const result = computeBlocks(sessions, hours, limit);
+
+      if (options.format === 'json') {
+        console.log(JSON.stringify(result, null, 2));
+        process.exit(0);
+      }
+
+      const activeLabel = (w: BillingWindow) => w.isActive ? colorize('● ACTIVE', 'green') : colorize('completed', 'gray');
+      const formatTokens = (t: number) => t >= 1_000_000 ? `${(t / 1_000_000).toFixed(1)}M` : t >= 1_000 ? `${(t / 1_000).toFixed(0)}K` : String(t);
+
+      console.log(colorize(`\nBilling Windows (${hours}h)` + (limit ? ` · ${formatTokens(limit)} limit` : ''), 'cyan'));
+
+      if (result.windows.length === 0) {
+        console.log(colorize('  No session data found for this period.', 'yellow'));
+        process.exit(0);
+      }
+
+      // Show current window first if active
+      if (result.currentWindow) {
+        const w = result.currentWindow;
+        const bar = formatProgressBar(w.utilizationPercent, 14);
+        console.log(colorize(`\n  Window ${w.index} ${activeLabel(w)}`, 'cyan'));
+        console.log(`  ${bar}`);
+        console.log(`  ${formatWindowDate(w.startTime)} ${formatTimeRange(w.startTime, w.endTime)}`);
+        console.log(`  ${formatTokens(w.totalTokens)} tokens · $${w.totalCostUSD.toFixed(2)} · ${w.sessionCount} sessions`);
+      }
+
+      // Show other recent windows
+      const otherWindows = result.windows.filter(w => !w.isActive).slice(0, 5);
+      if (otherWindows.length > 0) {
+        console.log(colorize(`\n  Recent windows:`, 'gray'));
+        for (const w of otherWindows) {
+          const bar = formatProgressBar(w.utilizationPercent, 8);
+          console.log(`  #${w.index} ${bar.padEnd(20)} ${formatWindowDate(w.startTime)} ${formatTokens(w.totalTokens).padStart(6)} tokens · $${w.totalCostUSD.toFixed(2)}`);
+        }
+      }
+
+      console.log(colorize(`\n  Total: ${formatTokens(result.totalTokens)} tokens · $${result.totalCostUSD.toFixed(2)} across ${result.windows.length} windows`, 'gray'));
+      console.log('');
+
     } catch (err: any) {
       console.error(colorize(`Error: ${err.message}`, 'red'));
       process.exit(1);
