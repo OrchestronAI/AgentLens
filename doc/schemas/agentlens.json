@@ -1,0 +1,44 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://schemastore.org/agentlens.json",
+  "title": "AgentLens Configuration",
+  "description": "Configuration file for AgentLens AI developer analytics tool",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "JSON Schema reference for IDE autocomplete"
+    },
+    "provider": {
+      "type": "string",
+      "description": "Default provider filter for commands",
+      "default": "all",
+      "examples": ["all", "claude", "cursor", "codex", "opencode"]
+    },
+    "timezone": {
+      "type": "string",
+      "description": "IANA timezone for date display and reporting",
+      "default": "UTC",
+      "examples": ["Asia/Kolkata", "America/New_York", "Europe/London"]
+    },
+    "defaultPeriod": {
+      "type": "string",
+      "description": "Default time period for report and status commands",
+      "default": "week",
+      "enum": ["today", "week", "month", "all"]
+    },
+    "outputFormat": {
+      "type": "string",
+      "description": "Default output format for CLI commands",
+      "default": "text",
+      "enum": ["text", "json"]
+    },
+    "currency": {
+      "type": "string",
+      "description": "Default currency code for cost display",
+      "default": "USD",
+      "examples": ["USD", "EUR", "GBP", "INR", "JPY"]
+    }
+  }
+}
