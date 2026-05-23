@@ -593,7 +593,7 @@ export const App: React.FC = () => {
       const result = await CoreEngine.runFull(days, 'USD', filters);
       const exportData = CoreEngine.buildExportData(result.sessions, result.metrics, days);
 
-      const allProviders = getAllProviders().map((provider) => ({
+      const allProviders = (await getAllProviders()).map((provider) => ({
         id: provider.id,
         name: provider.name,
         available: provider.isAvailable(),

@@ -12,13 +12,15 @@ export class CurrencyConverter {
   /**
    * Retrieves the exchange rate from USD to target currency.
    * Caches locally for 24h to avoid API rate limits.
+   * @param offline - If true, skip network fetch and use cached rate (or 1:1 fallback).
    */
-  static async getRate(targetCurrency: string): Promise<number> {
+  static async getRate(targetCurrency: string, offline = false): Promise<number> {
     const cur = targetCurrency.toUpperCase();
     if (cur === 'USD') return 1.0;
 
     const cachePath = join(config.cacheDir, 'currency.json');
 
+    // Step 1: Try cached rate (always available, even offline)
     try {
       if (existsSync(cachePath)) {
         const stats = readFileSync(cachePath, 'utf8');
@@ -28,11 +30,25 @@ export class CurrencyConverter {
         if (age < config.cacheMaxAgeMs && parsed.rates[cur]) {
           return parsed.rates[cur];
         }
+
+        // Use stale cache if offline
+        if (offline && parsed.rates[cur]) {
+          return parsed.rates[cur];
+        }
       }
     } catch {
       // Ignore cache errors
     }
 
+    // Step 2: Skip network fetch if offline
+    if (offline) {
+      if (process.env.AGENTLENS_DEBUG) {
+        console.log(`[agentlens] Offline mode: skipping exchange rate fetch for ${cur}`);
+      }
+      return 1.0;
+    }
+
+    // Step 3: Fetch fresh rates from API
     try {
       const response = await fetch(this.EXCHANGE_API);
       if (!response.ok) throw new Error('API fetch failed');
@@ -56,8 +72,8 @@ export class CurrencyConverter {
     return 1.0; // Fallback
   }
 
-  static async convert(amountUSD: number, targetCurrency: string): Promise<number> {
-    const rate = await this.getRate(targetCurrency);
+  static async convert(amountUSD: number, targetCurrency: string, offline = false): Promise<number> {
+    const rate = await this.getRate(targetCurrency, offline);
     return amountUSD * rate;
   }
 }

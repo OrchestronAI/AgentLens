@@ -3,10 +3,10 @@
 // ─────────────────────────────────────────────────────────────
 
 import { describe, it, expect } from 'vitest';
-import { analyzeInefficiencies } from '../../src/core/optimizer/index.js';
+import { analyzeInefficiencies, computeHealthScore, loadHealthHistory, saveHealthReport } from '../../src/core/optimizer/index.js';
 import { analyzeAdvice } from '../../src/core/optimizer/advice.js';
 import { computeMetrics } from '../../src/core/metrics/index.js';
-import type { Session, ToolUsage } from '../../src/types/index.js';
+import type { Session, ToolUsage, Metrics } from '../../src/types/index.js';
 
 describe('Optimizer', () => {
   it('detects high bash output waste', () => {
@@ -120,5 +120,61 @@ describe('Optimizer', () => {
 
     expect(advice.events.some((event) => event.kind === 'mcp-failure-spike')).toBe(true);
     expect(advice.toolAdvice.some((item) => item.title.includes('broken-mcp'))).toBe(true);
+  });
+
+  it('computes A grade with no findings and good cache hit rate', () => {
+    const result = computeHealthScore([], {
+      overview: { cacheHitRate: 30, totalCostUSD: 0 } as any,
+    } as Metrics);
+    // 100 base + 0 penalty + 5 cache bonus = 105 capped at 100
+    expect(result.score).toBe(100);
+    expect(result.grade).toBe('A');
+    expect(result.cacheHitRate).toBe(30);
+    expect(result.cacheBonus).toBe(5);
+  });
+
+  it('penalizes very low cache hit rate', () => {
+    const findings = [{
+      kind: 'bash-output-waste',
+      severity: 'Medium',
+      title: 'Test',
+      description: 'test',
+      estimatedTokensWasted: 1000,
+      estimatedCostWastedUSD: 0.1,
+      triggerValue: 1,
+    }];
+    const result = computeHealthScore(findings, {
+      overview: { cacheHitRate: 3, totalCostUSD: 10 } as any,
+    } as Metrics);
+    // Medium penalty (7) + heavy cache penalty (-10) = 17 total, score = 83
+    expect(result.score).toBe(83);
+    expect(result.cacheBonus).toBe(-10);
+    expect(result.breakdown['cache-efficiency']).toBe(-10);
+  });
+
+  it('saves and loads health history', () => {
+    saveHealthReport({ score: 95, grade: 'A', breakdown: {}, cacheHitRate: 30, issueCount: 0 }, 42.50);
+    const history = loadHealthHistory();
+    expect(history.length).toBeGreaterThanOrEqual(1);
+    const last = history[history.length - 1];
+    expect(last.score).toBe(95);
+    expect(last.grade).toBe('A');
+    expect(last.totalCostUSD).toBe(42.50);
+  });
+
+  it('grades F with many high-severity issues', () => {
+    const findings = Array.from({ length: 10 }).map((_, i) => ({
+      kind: `issue-${i}`,
+      severity: 'High' as const,
+      title: `Issue ${i}`,
+      description: 'test',
+      estimatedTokensWasted: 5000,
+      estimatedCostWastedUSD: 0.5,
+      triggerValue: i,
+    }));
+    const result = computeHealthScore(findings);
+    expect(result.score).toBeLessThan(30);
+    expect(result.grade).toBe('F');
+    expect(result.issueCount).toBe(10);
   });
 });

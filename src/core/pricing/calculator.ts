@@ -23,8 +23,16 @@ export class PricingEngine {
     };
   }
 
-  static async loadPrices(): Promise<void> {
+  /**
+   * Load prices from bundled data, overrides, cache, and/or LiteLLM.
+   * @param offline - If true, skip fetching from LiteLLM and only use cached/bundled prices.
+   * @returns Object with cache info: { cacheHit, cacheFresh, cacheTimestamp } for CLI warnings.
+   */
+  static async loadPrices(offline = false): Promise<{ cacheHit: boolean; cacheFresh: boolean; cacheTimestamp: number }> {
     const cachePath = join(config.cacheDir, 'pricing.json');
+    let cacheHit = false;
+    let cacheFresh = false;
+    let cacheTimestamp = 0;
 
     // Step 1: Try to load bundled pricing first (always available offline)
     await this.loadBundledPrices();
@@ -34,24 +42,42 @@ export class PricingEngine {
       await this.loadUserOverride(config.pricingOverridePath);
     }
 
-    // Step 3: Try to load or fetch cached prices
+    // Step 3: Try to load cached LiteLLM prices
     try {
       if (existsSync(cachePath)) {
         const stats = readFileSync(cachePath, 'utf8');
         const parsed = JSON.parse(stats);
-        const age = Date.now() - parsed.timestamp;
+        cacheTimestamp = parsed.timestamp;
+        const age = Date.now() - cacheTimestamp;
 
         if (age < config.cacheMaxAgeMs) {
           this.populateMap(parsed.data);
-          return;
+          cacheHit = true;
+          cacheFresh = true;
+        } else if (offline) {
+          // Use stale cache in offline mode — caller will show degradation warning
+          this.populateMap(parsed.data);
+          cacheHit = true;
+          cacheFresh = false;
         }
       }
     } catch {
-      // Proceed to fetch if cache read fails
+      // Ignore cache read errors
     }
 
-    // Step 4: Fetch fresh prices from LiteLLM (only if online)
+    // Step 4: Use cached (fresh or stale) — no need to fetch
+    if (cacheHit) return { cacheHit, cacheFresh, cacheTimestamp };
+
+    // Step 5: Fetch fresh prices from LiteLLM (skip if offline)
+    if (offline) {
+      if (process.env.AGENTLENS_DEBUG) {
+        console.log('[agentlens] Offline mode: skipping LiteLLM price fetch');
+      }
+      return { cacheHit: false, cacheFresh: false, cacheTimestamp: 0 };
+    }
+
     await this.fetchLiteLLMPrices();
+    return { cacheHit: true, cacheFresh: true, cacheTimestamp: Date.now() };
   }
 
   private static async loadBundledPrices(): Promise<void> {

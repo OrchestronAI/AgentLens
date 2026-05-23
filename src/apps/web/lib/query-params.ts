@@ -15,6 +15,7 @@ const VALID_PROVIDERS = new Set<ProviderFilter>([
   'openclaw',
   'roo-code',
   'kilocode',
+  'amp',
 ]);
 
 export function sanitizePeriod(value: string | null, fallback: string): string {

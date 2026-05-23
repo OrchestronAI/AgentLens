@@ -143,13 +143,13 @@ describe('Deduplication', () => {
 });
 
 describe('Provider Registry', () => {
-  it('getAvailableProviders returns only available providers', () => {
-    const providers = getAvailableProviders();
+  it('getAvailableProviders returns only available providers', async () => {
+    const providers = await getAvailableProviders();
     expect(Array.isArray(providers)).toBe(true);
   });
 
-  it('registers public provider ids for gemini, kiro, kiro-vscode, openclaw, roo-code, and kilocode', () => {
-    const providerIds = getAllProviders().map((provider) => provider.id);
+  it('registers public provider ids for gemini, kiro, kiro-vscode, openclaw, roo-code, and kilocode', async () => {
+    const providerIds = (await getAllProviders()).map((provider) => provider.id);
     expect(providerIds).toEqual(expect.arrayContaining(['gemini', 'kiro', 'kiro-vscode', 'openclaw', 'roo-code', 'kilocode']));
   });
 });
