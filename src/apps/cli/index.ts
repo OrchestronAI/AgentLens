@@ -18,6 +18,8 @@ import config from '../../config/env.js';
 import { analyzeModels, compareModels, getModelSessions } from '../../core/compare.js';
 import { detectWaste, calculateHealthScore } from '../../core/waste-detector.js';
 import { getModelDisplayName } from '../../utils/model-display.js';
+import { readConfigFile, writeConfigFile, deleteConfigFile, getEffectiveConfig, CONFIG_FILE_PATH, KNOWN_KEYS } from '../../config/config-file.js';
+import { mergeConfigFile } from '../../config/env.js';
 
 interface CLIOptions {
   period?: string;
@@ -739,6 +741,84 @@ cacheProgram
     }
   });
 
+// ── Config Management ──────────────────────────────────────────
+
+const configProgram = program
+  .command('config')
+  .description('Manage persistent configuration file');
+
+configProgram
+  .command('get [key]')
+  .description('Show config value(s). With key: show specific key. Without: show all.')
+  .option('--format <type>', 'Output format: text, json', 'text')
+  .action(async (key, options) => {
+    try {
+      const effective = await getEffectiveConfig();
+
+      if (key) {
+        if (!(key in KNOWN_KEYS)) {
+          console.error(colorize(`Unknown key "${key}". Allowed keys: ${Object.keys(KNOWN_KEYS).join(', ')}`, 'red'));
+          process.exit(1);
+        }
+        const value = (effective as any)[key];
+        if (options.format === 'json') {
+          console.log(JSON.stringify({ [key]: value }));
+        } else {
+          console.log(`${key}: ${value}`);
+        }
+      } else {
+        if (options.format === 'json') {
+          console.log(JSON.stringify(effective, null, 2));
+        } else {
+          console.log(colorize('Active configuration:', 'cyan'));
+          console.log(colorize('  (file + env overrides + defaults)', 'gray'));
+          for (const k of Object.keys(KNOWN_KEYS)) {
+            console.log(`  ${k.padEnd(18)} ${(effective as any)[k]}`);
+          }
+          console.log(colorize(`\n  File: ${CONFIG_FILE_PATH}`, 'gray'));
+        }
+      }
+    } catch (err: any) {
+      console.error(colorize(`Error: ${err.message}`, 'red'));
+      process.exit(1);
+    }
+  });
+
+configProgram
+  .command('set <key> <value>')
+  .description('Set a config value (creates config file if missing)')
+  .action(async (key, value) => {
+    try {
+      if (!(key in KNOWN_KEYS)) {
+        console.error(colorize(`Unknown key "${key}". Allowed keys: ${Object.keys(KNOWN_KEYS).join(', ')}`, 'red'));
+        process.exit(1);
+      }
+
+      const current = await readConfigFile();
+      (current as any)[key] = value;
+      await writeConfigFile(current);
+      console.log(colorize(`Set ${key} = ${value}`, 'green'));
+      console.log(colorize(`  (${CONFIG_FILE_PATH})`, 'gray'));
+    } catch (err: any) {
+      console.error(colorize(`Error: ${err.message}`, 'red'));
+      process.exit(1);
+    }
+  });
+
+configProgram
+  .command('reset')
+  .description('Delete the config file (all values fall back to env vars and defaults)')
+  .action(async () => {
+    try {
+      await deleteConfigFile();
+      console.log(colorize('Config file deleted.', 'green'));
+      console.log(colorize('  All values will use environment variables or defaults.', 'gray'));
+    } catch (err: any) {
+      console.error(colorize(`Error: ${err.message}`, 'red'));
+      process.exit(1);
+    }
+  });
+
 program
   .command('advise')
   .description('Show optimization advice based on current session data')
@@ -1107,5 +1187,16 @@ program
       process.exit(1);
     }
   });
+
+// Bootstrap: eagerly merge config file into the config module
+// so commands like report/status/optimize pick up file-based defaults
+// Config file is optional — failures are non-fatal
+(async () => {
+  try {
+    await mergeConfigFile();
+  } catch {
+    // Non-fatal — config file is optional
+  }
+})();
 
 program.parse(process.argv);
