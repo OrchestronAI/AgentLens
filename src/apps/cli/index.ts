@@ -547,6 +547,45 @@ program
   });
 
 program
+  .command('statusline')
+  .description('Compact one-liner for shell hooks (e.g. Claude Code status bar)')
+  .option('-p, --period <period>', 'Time period: today, week, month, all', 'today')
+  .option('--provider <provider>', 'Filter by provider')
+  .option('--format <type>', 'Output format: text, json', 'text')
+  .option('--full-reparse', 'Ignore incremental cache and reparse source sessions')
+  .action(async (options) => {
+    try {
+      const periodDays = parsePeriod(options.period || 'today');
+      const filters = getFilters(options);
+      const result = await CoreEngine.runFull(periodDays, 'USD', filters);
+      const { overview } = result.metrics;
+      const formatTokens = (t: number) => t >= 1_000_000 ? `${(t / 1_000_000).toFixed(1)}M` : t >= 1_000 ? `${(t / 1_000).toFixed(0)}K` : String(t);
+
+      if (options.format === 'json') {
+        console.log(JSON.stringify({
+          costUSD: overview.totalCostUSD,
+          tokens: overview.totalTokens,
+          sessions: overview.sessionsCount,
+          cacheHitRate: overview.cacheHitRate,
+          period: options.period || 'today',
+          issues: result.events?.length || 0,
+        }));
+        process.exit(0);
+      }
+
+      const cost = `$${overview.totalCostUSD.toFixed(2)}`;
+      const tokens = `${formatTokens(overview.totalTokens)} tokens`;
+      const cache = overview.cacheHitRate > 0 ? ` ⚡ ${overview.cacheHitRate.toFixed(0)}% cache` : '';
+      const issues = (result.events || []).length > 0 ? ` · ⚠ ${result.events!.length} issues` : '';
+
+      console.log(`${cost} ${options.period} · ${tokens}${cache}${issues}`);
+    } catch (err: any) {
+      console.error(colorize(`Error: ${err.message}`, 'red'));
+      process.exit(1);
+    }
+  });
+
+program
   .command('blocks')
   .description(`Show billing window blocks (default ${DEFAULT_WINDOW_HOURS}h rolling windows)`)
   .option('--hours <n>', 'Window size in hours', String(DEFAULT_WINDOW_HOURS))
