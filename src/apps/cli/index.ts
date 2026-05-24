@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { Command } from 'commander';
+import { Command, type Command as CmdType } from 'commander';
 import { existsSync, readFileSync, writeFileSync } from 'fs';
 import { spawn } from 'child_process';
 import { createRequire } from 'module';
@@ -17,6 +17,10 @@ import type { OptimizationEvent, ToolAdvice } from '../../types/index.js';
 import config from '../../config/env.js';
 import { analyzeModels, compareModels, getModelSessions } from '../../core/compare.js';
 import { detectWaste, calculateHealthScore } from '../../core/waste-detector.js';
+import { getModelDisplayName } from '../../utils/model-display.js';
+import { readConfigFile, writeConfigFile, deleteConfigFile, getEffectiveConfig, CONFIG_FILE_PATH, KNOWN_KEYS } from '../../config/config-file.js';
+import { mergeConfigFile } from '../../config/env.js';
+import { computeBlocks, formatProgressBar, formatTimeRange, formatWindowDate, DEFAULT_WINDOW_HOURS, DEFAULT_TOKEN_LIMIT, type BillingWindow } from '../../core/blocks.js';
 
 interface CLIOptions {
   period?: string;
@@ -27,6 +31,10 @@ interface CLIOptions {
   currency?: string;
   fullReparse?: boolean;
   pricingOverride?: string;
+  from?: string;
+  to?: string;
+  timezone?: string;
+  offline?: boolean;
 }
 
 function collect(val: string, acc: string[]): string[] {
@@ -46,12 +54,63 @@ function parsePeriod(period: string): number {
   }
 }
 
+/** Shared option definitions for date range flags */
+const DATE_RANGE_OPTIONS = [
+  ['--from <date>', 'Start date (YYYY-MM-DD) — overrides --period'],
+  ['--to <date>', 'End date (YYYY-MM-DD) — defaults to today'],
+  ['--timezone <tz>', 'IANA timezone (e.g. Asia/Kolkata)'],
+] as const;
+
+/** Parse --from/--to into a DateRange or null. Returns null if neither is set. */
+function parseDateRange(from?: string, to?: string): { dateRange?: import('../../types/index.js').DateRange; periodDays: number } | null {
+  if (!from && !to) return null;
+
+  const now = Date.now();
+  const startOfToday = new Date().setHours(0, 0, 0, 0);
+
+  let fromMs: number;
+  let toMs: number;
+
+  if (from) {
+    const d = new Date(from + 'T00:00:00');
+    if (isNaN(d.getTime())) throw new Error(`Invalid --from date "${from}". Use YYYY-MM-DD format.`);
+    fromMs = d.getTime();
+  } else {
+    fromMs = startOfToday;
+  }
+
+  if (to) {
+    const d = new Date(to + 'T23:59:59');
+    if (isNaN(d.getTime())) throw new Error(`Invalid --to date "${to}". Use YYYY-MM-DD format.`);
+    toMs = d.getTime();
+  } else {
+    toMs = now;
+  }
+
+  if (fromMs > toMs) throw new Error(`--from date (${from}) is after --to date (${to})`);
+
+  // Compute equivalent periodDays for backward compatibility
+  const periodDays = Math.ceil((now - fromMs) / (24 * 60 * 60 * 1000));
+
+  return {
+    dateRange: { from: fromMs, to: toMs },
+    periodDays,
+  };
+}
+
 function getFilters(options: CLIOptions) {
+  const dateInfo = parseDateRange(options.from, options.to);
+  // Check subcommand --offline flag or root-level --offline flag via argv
+  const offline = options.offline ?? process.argv.includes('--offline');
+
   return {
     provider: options.provider as ProviderFilter | undefined,
     projects: options.project,
     exclude: options.exclude,
     fullReparse: options.fullReparse,
+    dateRange: dateInfo?.dateRange,
+    timezone: options.timezone || undefined,
+    offline,
   };
 }
 
@@ -286,22 +345,32 @@ program
   .option('-p, --port <port>', 'Port to run on', '3000')
   .option('--dev', 'Run the dashboard with the Next.js dev server')
   .option('--no-open', 'Do not open the browser automatically')
+  .option('--refresh <seconds>', 'Auto-refresh interval in seconds (e.g. 60); sets AGENTLENS_REFRESH_SECONDS')
   .action((options) => {
     const port = normalizePort(options.port || '3000');
     const { dashboardDir, nextBin, usingProductionRuntime } = prepareDashboardRuntime(options.dev === true);
     const dashboardUrl = `http://127.0.0.1:${port}`;
     const dashboardMode = usingProductionRuntime ? 'production' : 'development';
 
+    if (options.refresh) {
+      console.log(colorize(`Auto-refresh enabled: page will reload every ${options.refresh}s`, 'gray'));
+    }
+
     console.log(colorize(`Starting AgentLens dashboard (${dashboardMode}) on http://localhost:${port}...`, 'cyan'));
+
+    const childEnv: Record<string, string | undefined> = {
+      ...process.env,
+      AGENTLENS_WEB_DIST_DIR: getDashboardDistDir(),
+      NEXT_TELEMETRY_DISABLED: '1',
+    };
+    if (options.refresh) {
+      childEnv.AGENTLENS_REFRESH_SECONDS = String(options.refresh);
+    }
 
     const child = spawn(process.execPath, [path.normalize(nextBin), usingProductionRuntime ? 'start' : 'dev', '--hostname', '127.0.0.1', '--port', port], {
       cwd: dashboardDir,
       stdio: 'inherit',
-      env: {
-        ...process.env,
-        AGENTLENS_WEB_DIST_DIR: getDashboardDistDir(),
-        NEXT_TELEMETRY_DISABLED: '1',
-      },
+      env: childEnv,
     });
 
     bindChildLifecycle(child);
@@ -341,15 +410,19 @@ program
   .command('report')
   .description('Generate a detailed usage and cost report')
   .option('-p, --period <period>', 'Time period: today, week, month, all, or number of days', 'week')
-  .option('--provider <provider>', 'Filter by provider: claude, codex, cursor, opencode, pi, copilot, all')
+  .option('--from <date>', 'Start date (YYYY-MM-DD) — overrides --period')
+  .option('--to <date>', 'End date (YYYY-MM-DD) — defaults to today')
+  .option('--timezone <tz>', 'IANA timezone (e.g. Asia/Kolkata)')
+  .option('--provider <provider>', 'Filter by provider: claude, codex, cursor, opencode, pi, omp, copilot, kiro, kiro-vscode, gemini, openclaw, roo-code, kilocode, all')
   .option('--project <name>', 'Show only projects matching name (repeatable)', collect, [])
   .option('--exclude <name>', 'Exclude projects matching name (repeatable)', collect, [])
   .option('--format <type>', 'Output format: text, json', 'text')
   .option('-c, --currency <code>', 'Target currency code (e.g. EUR, GBP)', 'USD')
   .option('--full-reparse', 'Ignore incremental cache and reparse source sessions')
   .option('--minimal', 'Output minimal JSON without session content')
+  .option('--refresh <seconds>', 'Auto-refresh interval in seconds (e.g. 60)')
   .action(async (options) => {
-    try {
+    const runOnce = async (): Promise<void> => {
       const periodDays = parsePeriod(options.period || 'week');
       const filters = getFilters(options);
       const result = await CoreEngine.runFull(periodDays, options.currency, filters);
@@ -370,7 +443,7 @@ program
             projects: exportData.byProject,
             models: Object.values(result.metrics.byModel).map((m: any) => ({
               id: m.model,
-              name: m.model,
+              name: getModelDisplayName(m.model),
               costUSD: m.costUSD,
               totalTokens: m.totalTokens,
               inputTokens: m.inputTokens,
@@ -380,7 +453,7 @@ program
         } else {
           console.log(JSON.stringify(result, null, 2));
         }
-        process.exit(0);
+        return;
       }
 
       const { metrics, findings, insights, events = [], toolAdvice = [], processing } = result;
@@ -426,7 +499,7 @@ program
         const models = Object.values(metrics.byModel).sort((a, b) => b.costUSD - a.costUSD);
         for (const m of models.slice(0, 5)) {
           const est = m.isEstimated ? ' (est.)' : '';
-          console.log(`  ${(m.model || 'unknown').padEnd(25)} ${formatCurrency(m.costUSD, 'USD')}${est}`);
+          console.log(`  ${getModelDisplayName(m.model || 'unknown').padEnd(25)} ${formatCurrency(m.costUSD, 'USD')}${est}`);
         }
       }
 
@@ -462,20 +535,37 @@ program
 
         if (dHit >= 50) {
           console.log(colorize(`⚠️ Daily budget reached ${dHit}% (${formatCurrency(dailyCost, budgetCurrency)} / ${formatCurrency(b.daily || 0, budgetCurrency)})`, dHit >= 90 ? 'red' : dHit >= 75 ? 'yellow' : 'yellow'));
-          // System notification
-          void notify('AgentLens Budget Alert', `Daily budget reached ${dHit}% (${formatCurrency(dailyCost, budgetCurrency)} / ${formatCurrency(b.daily || 0, budgetCurrency)})`).catch(() => {});
+          void notify('AgentLens Budget Alert', `Daily budget reached ${dHit}%`).catch(() => {});
         }
         if (mHit >= 50) {
           console.log(colorize(`⚠️ Monthly budget reached ${mHit}% (${formatCurrency(monthlyCost, budgetCurrency)} / ${formatCurrency(b.monthly || 0, budgetCurrency)})`, mHit >= 90 ? 'red' : mHit >= 75 ? 'yellow' : 'yellow'));
-          // System notification
-          void notify('AgentLens Budget Alert', `Monthly budget reached ${mHit}% (${formatCurrency(monthlyCost, budgetCurrency)} / ${formatCurrency(b.monthly || 0, budgetCurrency)})`).catch(() => {});
+          void notify('AgentLens Budget Alert', `Monthly budget reached ${mHit}%`).catch(() => {});
         }
-      } catch (e: any) {
-        // Non-fatal; do not disrupt report output if budget check fails
+      } catch {
+        // Non-fatal
       }
 
       console.log('');
-      
+    };
+
+    try {
+      await runOnce();
+      if (options.refresh) {
+        const intervalMs = parseInt(options.refresh, 10) * 1000;
+        if (isNaN(intervalMs) || intervalMs < 1000) {
+          console.error(colorize('Error: --refresh must be a positive number of seconds', 'red'));
+          process.exit(1);
+        }
+        console.log(colorize(`Auto-refreshing every ${options.refresh}s — press Ctrl+C to stop`, 'gray'));
+        setInterval(() => {
+          console.clear();
+          runOnce().catch((err: any) => {
+            console.error(colorize(`Error: ${err.message}`, 'red'));
+          });
+        }, intervalMs);
+      } else {
+        process.exit(0);
+      }
     } catch (err: any) {
       console.error(colorize(`Error: ${err.message}`, 'red'));
       process.exit(1);
@@ -486,9 +576,16 @@ program
   .command('status')
   .description('Quick one-line status check')
   .option('-p, --period <period>', 'Time period: today, week, month, all', 'today')
+  .option('--from <date>', 'Start date (YYYY-MM-DD) — overrides --period')
+  .option('--to <date>', 'End date (YYYY-MM-DD) — defaults to today')
+  .option('--timezone <tz>', 'IANA timezone (e.g. Asia/Kolkata)')
   .option('--provider <provider>', 'Filter by provider')
   .option('--format <type>', 'Output format: text, json', 'text')
   .option('--full-reparse', 'Ignore incremental cache and reparse source sessions')
+  .option('--project <name>', 'Filter by project (repeatable)', collect, [])
+  .option('--exclude <name>', 'Exclude projects (repeatable)', collect, [])
+  .option('--project <name>', 'Filter by project (repeatable)', collect, [])
+  .option('--exclude <name>', 'Exclude projects (repeatable)', collect, [])
   .action(async (options) => {
     try {
       const periodDays = parsePeriod(options.period || 'today');
@@ -504,7 +601,8 @@ program
       const budgetUtilization = dailyBudget > 0 ? (today.totalCostUSD / dailyBudget) * 100 : 0;
 
       if (options.format === 'json') {
-        const activeProviders = (await import('../../providers/index.js')).getAllProviders()
+        const { getAllProviders: getAllProvs } = await import('../../providers/index.js');
+        const activeProviders = (await getAllProvs())
           .filter(p => p.isAvailable())
           .map(p => p.id);
           
@@ -543,21 +641,170 @@ program
   });
 
 program
-  .command('optimize')
-  .description('Run optimization rules and surface findings')
-  .option('-p, --period <period>', 'Time period: today, week, month, all', '30days')
+  .command('statusline')
+  .description('Compact one-liner for shell hooks (e.g. Claude Code status bar)')
+  .option('-p, --period <period>', 'Time period: today, week, month, all', 'today')
+  .option('--from <date>', 'Start date (YYYY-MM-DD) — overrides --period')
+  .option('--to <date>', 'End date (YYYY-MM-DD) — defaults to today')
+  .option('--timezone <tz>', 'IANA timezone (e.g. Asia/Kolkata)')
   .option('--provider <provider>', 'Filter by provider')
   .option('--format <type>', 'Output format: text, json', 'text')
   .option('--full-reparse', 'Ignore incremental cache and reparse source sessions')
+  .option('--project <name>', 'Filter by project (repeatable)', collect, [])
+  .option('--exclude <name>', 'Exclude projects (repeatable)', collect, [])
   .action(async (options) => {
     try {
+      const periodDays = parsePeriod(options.period || 'today');
+      const filters = getFilters(options);
+      const result = await CoreEngine.runFull(periodDays, 'USD', filters);
+      const { overview } = result.metrics;
+      const formatTokens = (t: number) => t >= 1_000_000 ? `${(t / 1_000_000).toFixed(1)}M` : t >= 1_000 ? `${(t / 1_000).toFixed(0)}K` : String(t);
+
+      if (options.format === 'json') {
+        console.log(JSON.stringify({
+          costUSD: overview.totalCostUSD,
+          tokens: overview.totalTokens,
+          sessions: overview.sessionsCount,
+          cacheHitRate: overview.cacheHitRate,
+          period: options.period || 'today',
+          issues: result.events?.length || 0,
+        }));
+        process.exit(0);
+      }
+
+      const cost = `$${overview.totalCostUSD.toFixed(2)}`;
+      const tokens = `${formatTokens(overview.totalTokens)} tokens`;
+      const cache = overview.cacheHitRate > 0 ? ` ⚡ ${overview.cacheHitRate.toFixed(0)}% cache` : '';
+      const issues = (result.events || []).length > 0 ? ` · ⚠ ${result.events!.length} issues` : '';
+
+      console.log(`${cost} ${options.period} · ${tokens}${cache}${issues}`);
+    } catch (err: any) {
+      console.error(colorize(`Error: ${err.message}`, 'red'));
+      process.exit(1);
+    }
+  });
+
+program
+  .command('blocks')
+  .description(`Show billing window blocks (default ${DEFAULT_WINDOW_HOURS}h rolling windows)`)
+  .option('--hours <n>', 'Window size in hours', String(DEFAULT_WINDOW_HOURS))
+  .option('--limit <tokens>', 'Token limit per window')
+  .option('-p, --period <period>', 'Time period: today, week, month, all', '30days')
+  .option('--from <date>', 'Start date (YYYY-MM-DD) — overrides --period')
+  .option('--to <date>', 'End date (YYYY-MM-DD) — defaults to today')
+  .option('--timezone <tz>', 'IANA timezone (e.g. Asia/Kolkata)')
+  .option('--provider <provider>', 'Filter by provider')
+  .option('--format <type>', 'Output format: text, json', 'text')
+  .action(async (options) => {
+    try {
+      const hours = parseInt(options.hours, 10);
+      if (isNaN(hours) || hours < 1) {
+        console.error(colorize('--hours must be a positive number', 'red'));
+        process.exit(1);
+      }
+
+      const limit = options.limit ? parseInt(options.limit, 10) : DEFAULT_TOKEN_LIMIT;
+      const periodDays = parsePeriod(options.period || '30days');
+      const filters = getFilters(options);
+
+      const { sessions } = await CoreEngine.run(periodDays, 'USD', filters);
+      const result = computeBlocks(sessions, hours, limit);
+
+      if (options.format === 'json') {
+        console.log(JSON.stringify(result, null, 2));
+        process.exit(0);
+      }
+
+      const activeLabel = (w: BillingWindow) => w.isActive ? colorize('● ACTIVE', 'green') : colorize('completed', 'gray');
+      const formatTokens = (t: number) => t >= 1_000_000 ? `${(t / 1_000_000).toFixed(1)}M` : t >= 1_000 ? `${(t / 1_000).toFixed(0)}K` : String(t);
+
+      console.log(colorize(`\nBilling Windows (${hours}h)` + (limit ? ` · ${formatTokens(limit)} limit` : ''), 'cyan'));
+
+      if (result.windows.length === 0) {
+        console.log(colorize('  No session data found for this period.', 'yellow'));
+        process.exit(0);
+      }
+
+      // Show current window first if active
+      if (result.currentWindow) {
+        const w = result.currentWindow;
+        const bar = formatProgressBar(w.utilizationPercent, 14);
+        console.log(colorize(`\n  Window ${w.index} ${activeLabel(w)}`, 'cyan'));
+        console.log(`  ${bar}`);
+        console.log(`  ${formatWindowDate(w.startTime)} ${formatTimeRange(w.startTime, w.endTime)}`);
+        console.log(`  ${formatTokens(w.totalTokens)} tokens · $${w.totalCostUSD.toFixed(2)} · ${w.sessionCount} sessions`);
+      }
+
+      // Show other recent windows
+      const otherWindows = result.windows.filter(w => !w.isActive).slice(0, 5);
+      if (otherWindows.length > 0) {
+        console.log(colorize(`\n  Recent windows:`, 'gray'));
+        for (const w of otherWindows) {
+          const bar = formatProgressBar(w.utilizationPercent, 8);
+          console.log(`  #${w.index} ${bar.padEnd(20)} ${formatWindowDate(w.startTime)} ${formatTokens(w.totalTokens).padStart(6)} tokens · $${w.totalCostUSD.toFixed(2)}`);
+        }
+      }
+
+      console.log(colorize(`\n  Total: ${formatTokens(result.totalTokens)} tokens · $${result.totalCostUSD.toFixed(2)} across ${result.windows.length} windows`, 'gray'));
+      console.log('');
+
+    } catch (err: any) {
+      console.error(colorize(`Error: ${err.message}`, 'red'));
+      process.exit(1);
+    }
+  });
+
+program
+  .command('optimize')
+  .description('Run optimization rules and surface findings')
+  .option('-p, --period <period>', 'Time period: today, week, month, all', '30days')
+  .option('--from <date>', 'Start date (YYYY-MM-DD) — overrides --period')
+  .option('--to <date>', 'End date (YYYY-MM-DD) — defaults to today')
+  .option('--timezone <tz>', 'IANA timezone (e.g. Asia/Kolkata)')
+  .option('--provider <provider>', 'Filter by provider')
+  .option('--format <type>', 'Output format: text, json', 'text')
+  .option('--full-reparse', 'Ignore incremental cache and reparse source sessions')
+  .option('--project <name>', 'Filter by project (repeatable)', collect, [])
+  .option('--exclude <name>', 'Exclude projects (repeatable)', collect, [])
+  .option('--minimal', 'Output minimal JSON without session content')
+
+// ── Optimizer ───────────────────────────────────────────────────
+
+const optimizeProgram = program
+  .command('optimize')
+  .description('Run optimization rules and surface findings')
+  .option('-p, --period <period>', 'Time period: today, week, month, all', '30days')
+  .option('--from <date>', 'Start date (YYYY-MM-DD) — overrides --period')
+  .option('--to <date>', 'End date (YYYY-MM-DD) — defaults to today')
+  .option('--timezone <tz>', 'IANA timezone (e.g. Asia/Kolkata)')
+  .option('--provider <provider>', 'Filter by provider')
+  .option('--format <type>', 'Output format: text, json', 'text')
+  .option('--full-reparse', 'Ignore incremental cache and reparse source sessions')
+  .option('--project <name>', 'Filter by project (repeatable)', collect, [])
+  .option('--exclude <name>', 'Exclude projects (repeatable)', collect, [])
+  .option('--history', 'Show health score history from previous scans')
+  .action(async (options) => {
+    try {
+      const { computeHealthScore, saveHealthReport, loadHealthHistory, formatHistoryTable, getTrendIcon } = await import('../../core/optimizer/index.js');
+
+      // Handle --history flag: show previous scans and exit
+      if (options.history) {
+        const history = loadHealthHistory();
+        console.log(colorize('\n  Health Score History', 'cyan'));
+        console.log(colorize('  ─'.repeat(50), 'gray'));
+        for (const line of formatHistoryTable(history)) {
+          console.log(`  ${line}`);
+        }
+        console.log('');
+        process.exit(0);
+      }
+
       const periodDays = parsePeriod(options.period || '30days');
       const filters = getFilters(options);
       const { findings, insights, metrics, events = [], digests = [], toolAdvice = [], processing } = await CoreEngine.runFull(periodDays, 'USD', filters);
 
       if (options.format === 'json') {
-        const { computeHealthScore } = await import('../../core/optimizer/index.js');
-        const { score, grade } = computeHealthScore(findings);
+        const { score, grade, breakdown, cacheHitRate, cacheBonus } = computeHealthScore(findings, metrics);
         console.log(JSON.stringify({ 
           findings, 
           insights, 
@@ -567,13 +814,17 @@ program
           processing,
           healthScore: score, 
           healthGrade: grade,
+          healthBreakdown: breakdown,
+          cacheHitRate,
+          cacheBonus,
           totalCost: metrics?.overview?.totalCostUSD 
         }));
         process.exit(0);
       }
 
-      const { computeHealthScore, getTrendIcon } = await import('../../core/optimizer/index.js');
-      const { score, grade } = computeHealthScore(findings);
+      const { score, grade, breakdown, cacheHitRate, cacheBonus } = computeHealthScore(findings, metrics);
+      // Persist to history
+      saveHealthReport({ score, grade, breakdown, cacheHitRate, cacheBonus, issueCount: findings.length }, metrics?.overview?.totalCostUSD);
       const issueCount = findings.length;
       const totalCost = metrics?.overview?.totalCostUSD || 0;
       const totalTokensWasted = findings.reduce((sum, f) => sum + f.estimatedTokensWasted, 0);
@@ -675,7 +926,7 @@ program
   .description('List all supported providers')
   .action(async () => {
     try {
-      const all = getAllProviders();
+      const all = await getAllProviders();
       console.log('\n' + colorize('┌─ Supported Providers ─────────────────────────────┐', 'cyan'));
       for (const p of all) {
         const status = p.isAvailable() ? colorize('✓ Available', 'green') : colorize('✗ Not Found', 'gray');
@@ -738,13 +989,96 @@ cacheProgram
     }
   });
 
+// ── Config Management ──────────────────────────────────────────
+
+const configProgram = program
+  .command('config')
+  .description('Manage persistent configuration file');
+
+configProgram
+  .command('get [key]')
+  .description('Show config value(s). With key: show specific key. Without: show all.')
+  .option('--format <type>', 'Output format: text, json', 'text')
+  .action(async (key, options) => {
+    try {
+      const effective = await getEffectiveConfig();
+
+      if (key) {
+        if (!(key in KNOWN_KEYS)) {
+          console.error(colorize(`Unknown key "${key}". Allowed keys: ${Object.keys(KNOWN_KEYS).join(', ')}`, 'red'));
+          process.exit(1);
+        }
+        const value = (effective as any)[key];
+        if (options.format === 'json') {
+          console.log(JSON.stringify({ [key]: value }));
+        } else {
+          console.log(`${key}: ${value}`);
+        }
+      } else {
+        if (options.format === 'json') {
+          console.log(JSON.stringify(effective, null, 2));
+        } else {
+          console.log(colorize('Active configuration:', 'cyan'));
+          console.log(colorize('  (file + env overrides + defaults)', 'gray'));
+          for (const k of Object.keys(KNOWN_KEYS)) {
+            console.log(`  ${k.padEnd(18)} ${(effective as any)[k]}`);
+          }
+          console.log(colorize(`\n  File: ${CONFIG_FILE_PATH}`, 'gray'));
+        }
+      }
+    } catch (err: any) {
+      console.error(colorize(`Error: ${err.message}`, 'red'));
+      process.exit(1);
+    }
+  });
+
+configProgram
+  .command('set <key> <value>')
+  .description('Set a config value (creates config file if missing)')
+  .action(async (key, value) => {
+    try {
+      if (!(key in KNOWN_KEYS)) {
+        console.error(colorize(`Unknown key "${key}". Allowed keys: ${Object.keys(KNOWN_KEYS).join(', ')}`, 'red'));
+        process.exit(1);
+      }
+
+      const current = await readConfigFile();
+      (current as any)[key] = value;
+      await writeConfigFile(current);
+      console.log(colorize(`Set ${key} = ${value}`, 'green'));
+      console.log(colorize(`  (${CONFIG_FILE_PATH})`, 'gray'));
+    } catch (err: any) {
+      console.error(colorize(`Error: ${err.message}`, 'red'));
+      process.exit(1);
+    }
+  });
+
+configProgram
+  .command('reset')
+  .description('Delete the config file (all values fall back to env vars and defaults)')
+  .action(async () => {
+    try {
+      await deleteConfigFile();
+      console.log(colorize('Config file deleted.', 'green'));
+      console.log(colorize('  All values will use environment variables or defaults.', 'gray'));
+    } catch (err: any) {
+      console.error(colorize(`Error: ${err.message}`, 'red'));
+      process.exit(1);
+    }
+  });
+
 program
   .command('advise')
   .description('Show optimization advice based on current session data')
   .option('-p, --period <period>', 'Time period: today, week, month, all', '7days')
+  .option('--from <date>', 'Start date (YYYY-MM-DD) — overrides --period')
+  .option('--to <date>', 'End date (YYYY-MM-DD) — defaults to today')
+  .option('--timezone <tz>', 'IANA timezone (e.g. Asia/Kolkata)')
   .option('--provider <provider>', 'Filter by provider')
   .option('--format <type>', 'Output format: text, json', 'text')
   .option('--full-reparse', 'Ignore incremental cache and reparse source sessions')
+  .option('--project <name>', 'Filter by project (repeatable)', collect, [])
+  .option('--exclude <name>', 'Exclude projects (repeatable)', collect, [])
   .action(async (options) => {
     try {
       const periodDays = parsePeriod(options.period || '7days');
@@ -771,9 +1105,14 @@ program
   .command('anomalies')
   .description('List active anomaly and optimizer events')
   .option('-p, --period <period>', 'Time period: today, week, month, all', '7days')
+  .option('--from <date>', 'Start date (YYYY-MM-DD) — overrides --period')
+  .option('--to <date>', 'End date (YYYY-MM-DD) — defaults to today')
+  .option('--timezone <tz>', 'IANA timezone (e.g. Asia/Kolkata)')
   .option('--provider <provider>', 'Filter by provider')
   .option('--format <type>', 'Output format: text, json', 'text')
   .option('--full-reparse', 'Ignore incremental cache and reparse source sessions')
+  .option('--project <name>', 'Filter by project (repeatable)', collect, [])
+  .option('--exclude <name>', 'Exclude projects (repeatable)', collect, [])
   .action(async (options) => {
     try {
       const periodDays = parsePeriod(options.period || '7days');
@@ -794,9 +1133,14 @@ program
   .command('tools')
   .description('Show tool, MCP, and command efficiency rankings')
   .option('-p, --period <period>', 'Time period: today, week, month, all', '30days')
+  .option('--from <date>', 'Start date (YYYY-MM-DD) — overrides --period')
+  .option('--to <date>', 'End date (YYYY-MM-DD) — defaults to today')
+  .option('--timezone <tz>', 'IANA timezone (e.g. Asia/Kolkata)')
   .option('--provider <provider>', 'Filter by provider')
   .option('--format <type>', 'Output format: text, json', 'text')
   .option('--full-reparse', 'Ignore incremental cache and reparse source sessions')
+  .option('--project <name>', 'Filter by project (repeatable)', collect, [])
+  .option('--exclude <name>', 'Exclude projects (repeatable)', collect, [])
   .action(async (options) => {
     try {
       const periodDays = parsePeriod(options.period || '30days');
@@ -837,9 +1181,14 @@ program
   .description('Show a daily or weekly optimization digest')
   .option('--daily', 'Show the daily digest')
   .option('--weekly', 'Show the weekly digest')
+  .option('--from <date>', 'Start date (YYYY-MM-DD) — overrides --period')
+  .option('--to <date>', 'End date (YYYY-MM-DD) — defaults to today')
+  .option('--timezone <tz>', 'IANA timezone (e.g. Asia/Kolkata)')
   .option('--provider <provider>', 'Filter by provider')
   .option('--format <type>', 'Output format: text, json', 'text')
   .option('--full-reparse', 'Ignore incremental cache and reparse source sessions')
+  .option('--project <name>', 'Filter by project (repeatable)', collect, [])
+  .option('--exclude <name>', 'Exclude projects (repeatable)', collect, [])
   .action(async (options) => {
     try {
       const periodDays = options.daily ? 1 : 7;
@@ -871,6 +1220,9 @@ program
   .option('-f, --format <format>', 'Export format: csv, json', 'csv')
   .option('-o, --output <path>', 'Output file path')
   .option('-p, --period <period>', 'Time period: today, week, month, all', 'week')
+  .option('--from <date>', 'Start date (YYYY-MM-DD) — overrides --period')
+  .option('--to <date>', 'End date (YYYY-MM-DD) — defaults to today')
+  .option('--timezone <tz>', 'IANA timezone (e.g. Asia/Kolkata)')
   .option('--provider <provider>', 'Filter by provider')
   .option('--project <name>', 'Include projects (repeatable)', collect, [])
   .option('--exclude <name>', 'Exclude projects (repeatable)', collect, [])
@@ -909,9 +1261,14 @@ program
   .command('compare')
   .description('Compare usage metrics across models (enhanced)')
   .option('-p, --period <period>', 'Time period: today, week, month, all', '30days')
+  .option('--from <date>', 'Start date (YYYY-MM-DD) — overrides --period')
+  .option('--to <date>', 'End date (YYYY-MM-DD) — defaults to today')
+  .option('--timezone <tz>', 'IANA timezone (e.g. Asia/Kolkata)')
   .option('--provider <provider>', 'Filter by provider')
   .option('--format <type>', 'Output format: text, json', 'text')
   .option('--full-reparse', 'Ignore incremental cache and reparse source sessions')
+  .option('--project <name>', 'Filter by project (repeatable)', collect, [])
+  .option('--exclude <name>', 'Exclude projects (repeatable)', collect, [])
   .option('--model1 <model>', 'First model to compare')
   .option('--model2 <model>', 'Second model to compare')
   .option('--pricing-override <path>', 'Path to custom pricing JSON file')
@@ -1062,6 +1419,7 @@ program
   .command('budget:status')
   .description('Show current spend vs budget (daily and monthly)')
   .option('--project <name>', 'Filter by project (repeatable)', collect, [])
+  .option('--exclude <name>', 'Exclude projects (repeatable)', collect, [])
   .action(async (opts) => {
     try {
       const b = await getBudget();
@@ -1106,5 +1464,22 @@ program
       process.exit(1);
     }
   });
+
+// Bootstrap: eagerly merge config file into the config module
+// so commands like report/status/optimize pick up file-based defaults
+// Config file is optional — failures are non-fatal
+(async () => {
+  try {
+    await mergeConfigFile();
+  } catch {
+    // Non-fatal — config file is optional
+  }
+})();
+
+// Add --offline flag to every subcommand (supports both `agentlens --offline report`
+// and `agentlens report --offline` patterns)
+for (const cmd of program.commands) {
+  cmd.option('--offline', 'Skip network fetches; use cached pricing and exchange rates');
+}
 
 program.parse(process.argv);

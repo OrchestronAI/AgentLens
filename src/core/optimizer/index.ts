@@ -2,6 +2,8 @@
 // AgentLens – Optimizer (Enhanced)
 // ─────────────────────────────────────────────────────────────
 
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
+import { join } from 'path';
 import type { Session, WasteFinding, Metrics } from '../../types/index.js';
 import config from '../../config/env.js';
 import {
@@ -192,10 +194,33 @@ export function analyzeInefficiencies(
   return scoreFindings(activeFindings);
 }
 
-export function computeHealthScore(findings: WasteFinding[]): { score: number; grade: string; breakdown: Record<string, number> } {
+export interface HealthReport {
+  score: number;
+  grade: string;
+  breakdown: Record<string, number>;
+  /** Cache hit rate that was used in scoring */
+  cacheHitRate?: number;
+  /** How the cache hit rate affected the score */
+  cacheBonus?: number;
+  /** Total findings count */
+  issueCount?: number;
+}
+
+/**
+ * Enhanced health scoring with cache hit rate as a rubric factor.
+ *
+ * Rubric:
+ *   - Severity penalties: High=15, Medium=7, Low=3 per finding (max 100 penalty)
+ *   - Cache hit rate bonus/penalty: ±10 based on >= 20% (bonus) vs < 10% (penalty)
+ *   - Base score starts at 100 and deducts penalties, then applies cache adjustment
+ */
+export function computeHealthScore(
+  findings: WasteFinding[],
+  metrics?: Metrics
+): HealthReport {
   const weights = { High: 15, Medium: 7, Low: 3 };
   const maxPenalty = 100;
-  
+
   let penalty = 0;
   const breakdown: Record<string, number> = {};
 
@@ -205,17 +230,126 @@ export function computeHealthScore(findings: WasteFinding[]): { score: number; g
     const kind = f.kind || 'unknown';
     breakdown[kind] = (breakdown[kind] || 0) + weight;
   }
-  
-  const score = Math.max(0, 100 - Math.min(maxPenalty, penalty));
+
+  let score = Math.max(0, 100 - Math.min(maxPenalty, penalty));
+  let cacheBonus = 0;
+
+  // Cache hit rate rubric
+  if (metrics?.overview?.cacheHitRate != null) {
+    const cacheRate = metrics.overview.cacheHitRate;
+    if (cacheRate >= 25) {
+      cacheBonus = 5; // Bonus: excellent cache efficiency
+    } else if (cacheRate >= 20) {
+      cacheBonus = 3; // Small bonus: good
+    } else if (cacheRate >= 15) {
+      cacheBonus = 0; // Neutral: acceptable
+    } else if (cacheRate >= 10) {
+      cacheBonus = -3; // Minor penalty: below average
+    } else if (cacheRate > 5) {
+      cacheBonus = -5; // Penalty: poor
+    } else if (cacheRate > 0) {
+      cacheBonus = -10; // Heavy penalty: very poor
+    }
+    // cacheRate === 0 or undefined: no bonus/penalty
+    score = Math.max(0, Math.min(100, score + cacheBonus));
+    breakdown['cache-efficiency'] = cacheBonus;
+  }
+
   let grade: string;
-  
   if (score >= 90) grade = 'A';
   else if (score >= 75) grade = 'B';
   else if (score >= 55) grade = 'C';
   else if (score >= 30) grade = 'D';
   else grade = 'F';
-  
-  return { score, grade, breakdown };
+
+  return {
+    score,
+    grade,
+    breakdown,
+    cacheHitRate: metrics?.overview?.cacheHitRate,
+    cacheBonus,
+    issueCount: findings.length,
+  };
+}
+
+// ── Health Score History ────────────────────────────────────────
+
+export interface HealthHistoryEntry {
+  timestamp: number;
+  score: number;
+  grade: string;
+  breakdown: Record<string, number>;
+  cacheHitRate?: number;
+  issueCount?: number;
+  totalCostUSD?: number;
+}
+
+const HEALTH_HISTORY_FILE = 'health-history.json';
+const MAX_HISTORY_ENTRIES = 10;
+
+function getHistoryPath(): string {
+  return join(config.cacheDir, HEALTH_HISTORY_FILE);
+}
+
+export function loadHealthHistory(): HealthHistoryEntry[] {
+  const path = getHistoryPath();
+  try {
+    if (existsSync(path)) {
+      return JSON.parse(readFileSync(path, 'utf8'));
+    }
+  } catch {
+    // Corrupt or missing — start fresh
+  }
+  return [];
+}
+
+export function saveHealthReport(
+  report: HealthReport,
+  totalCostUSD?: number
+): void {
+  const history = loadHealthHistory();
+  history.push({
+    timestamp: Date.now(),
+    score: report.score,
+    grade: report.grade,
+    breakdown: report.breakdown,
+    cacheHitRate: report.cacheHitRate,
+    issueCount: report.issueCount,
+    totalCostUSD,
+  });
+
+  // Keep only the last N entries
+  while (history.length > MAX_HISTORY_ENTRIES) {
+    history.shift();
+  }
+
+  try {
+    mkdirSync(config.cacheDir, { recursive: true });
+    writeFileSync(getHistoryPath(), JSON.stringify(history, null, 2));
+  } catch {
+    // Non-fatal
+  }
+}
+
+export function formatHistoryTable(history: HealthHistoryEntry[]): string[] {
+  if (history.length === 0) return ['No health history available.'];
+
+  const lines: string[] = [];
+  lines.push('  #  │ Date          │ Grade │ Score │ Issues │ Cache Hit │ Cost');
+  lines.push('  ───┼───────────────┼───────┼───────┼────────┼───────────┼──────');
+
+  for (let i = 0; i < history.length; i++) {
+    const entry = history[i];
+    const date = new Date(entry.timestamp).toISOString().split('T')[0];
+    const cost = entry.totalCostUSD != null ? `$${entry.totalCostUSD.toFixed(2)}` : '—';
+    const cache = entry.cacheHitRate != null ? `${entry.cacheHitRate.toFixed(1)}%` : '—';
+    const issues = entry.issueCount != null ? String(entry.issueCount) : '—';
+    lines.push(
+      `  ${String(i + 1).padStart(2)} │ ${date.padEnd(13)} │ ${entry.grade.padEnd(5)} │ ${String(entry.score).padStart(3)}/100 │ ${issues.padStart(4)}  │ ${cache.padStart(7)} │ ${cost}`
+    );
+  }
+
+  return lines;
 }
 
 export { getTrendIcon };

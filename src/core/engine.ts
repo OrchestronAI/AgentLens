@@ -7,13 +7,32 @@ import { getDateRange } from '../utils/dates.js';
 import { computeMetrics } from './metrics/index.js';
 import { PricingEngine } from './pricing/calculator.js';
 import { CurrencyConverter } from './currency/index.js';
-import type { Metrics, Session, EngineResult, ExportData, DailyMetrics } from '../types/index.js';
+import type { Metrics, Session, DateRange, EngineResult, ExportData, DailyMetrics } from '../types/index.js';
 
 export interface FilterOptions {
   provider?: ProviderFilter;
   projects?: string[];
   exclude?: string[];
   fullReparse?: boolean;
+  /** Explicit date range (overrides periodDays) */
+  dateRange?: DateRange;
+  /** IANA timezone for date grouping */
+  timezone?: string;
+  /** Skip network fetches (pricing, currency) and use cached/bundled data only */
+  offline?: boolean;
+}
+
+/** Format a timestamp as a human-readable relative time string (e.g. "2 days ago") */
+function formatTimeAgo(timestamp: number): string {
+  const diffMs = Date.now() - timestamp;
+  const mins = Math.floor(diffMs / 60000);
+  if (mins < 60) return `${mins} min${mins === 1 ? '' : 's'} ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours} hour${hours === 1 ? '' : 's'} ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days} day${days === 1 ? '' : 's'} ago`;
+  const months = Math.floor(days / 30);
+  return `${months} month${months === 1 ? '' : 's'} ago`;
 }
 
 function filterSessionsByProject(sessions: Session[], projects: string[], exclude: string[]): Session[] {
@@ -100,11 +119,17 @@ export class CoreEngine {
     currencyCode: string = 'USD',
     filters?: FilterOptions
   ): Promise<{ sessions: Session[]; metrics: Metrics; processing: EngineResult['processing'] }> {
-    // 1. Load Prices
-    await PricingEngine.loadPrices();
+    // 1. Load Prices (skip network fetch if offline)
+    const priceInfo = await PricingEngine.loadPrices(filters?.offline ?? false);
+
+    // 1b. Warn if offline and cache is stale
+    if (filters?.offline && priceInfo.cacheHit && !priceInfo.cacheFresh) {
+      const ago = formatTimeAgo(priceInfo.cacheTimestamp);
+      console.warn(`⚠ Offline mode: pricing data is stale (last cached ${ago}). Some model prices may be inaccurate.`);
+    }
 
     // 2. Discover and Parse overlapping sessions across providers
-    const dateRange = getDateRange(periodDays);
+    const dateRange = filters?.dateRange ?? getDateRange(periodDays);
     const loaded = await getAllSessions(dateRange, filters?.provider, { forceReparse: filters?.fullReparse });
 
     // 3. Apply project filters
@@ -117,8 +142,8 @@ export class CoreEngine {
     // 4. Compute Metrics
     const metrics = await computeMetrics(filteredSessions);
 
-    // 5. Convert Currency if necessary
-    const rate = await CurrencyConverter.getRate(currencyCode);
+    // 5. Convert Currency if necessary (skip network fetch if offline)
+    const rate = await CurrencyConverter.getRate(currencyCode, filters?.offline ?? false);
     metrics.overview.totalCostLocal = metrics.overview.totalCostUSD * rate;
     metrics.overview.localCurrency = currencyCode.toUpperCase();
 
@@ -164,7 +189,7 @@ export class CoreEngine {
 
     // Get available providers status
     const { getAllProviders } = await import('../providers/index.js');
-    const allProviders = getAllProviders();
+    const allProviders = await getAllProviders();
     const providersList = allProviders.map(p => ({
       id: p.id,
       name: p.name,

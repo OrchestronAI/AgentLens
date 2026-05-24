@@ -4,7 +4,7 @@ import { getAllProviders } from '../../../lib/server-core';
 async function GET(): Promise<NextResponse> {
   try {
     return NextResponse.json({
-      providers: getAllProviders().map((provider) => ({
+      providers: (await getAllProviders()).map((provider) => ({
         id: provider.id,
         name: provider.name,
         available: provider.isAvailable(),
